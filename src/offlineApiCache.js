@@ -204,6 +204,7 @@ function createOfflineApiCache({ userDataDir, safeStorage, writeLog = () => {} }
       body: bodyText,
       baseBody: null,
       optimisticOnly,
+      etag: optimisticOnly ? null : payload.etag || null,
       byteSize,
       savedAt
     });
@@ -229,6 +230,7 @@ function createOfflineApiCache({ userDataDir, safeStorage, writeLog = () => {} }
       status: found.status,
       contentType: found.contentType,
       body: found.body,
+      etag: found.etag || null,
       savedAt: found.savedAt
     };
   }
@@ -347,6 +349,7 @@ function createOfflineApiCache({ userDataDir, safeStorage, writeLog = () => {} }
             body: entryValue.body,
             baseBody: typeof entryValue.baseBody === 'string' ? entryValue.baseBody : null,
             optimisticOnly: Boolean(entryValue.optimisticOnly),
+            etag: !entryValue.optimisticOnly && typeof entryValue.etag === 'string' ? entryValue.etag : null,
             byteSize,
             savedAt: entryValue.savedAt || lastSavedAt
           });
@@ -453,6 +456,7 @@ function createOfflineApiCache({ userDataDir, safeStorage, writeLog = () => {} }
         body: nextBody,
         baseBody: preservedBaseBody,
         optimisticOnly: Boolean(entryValue.optimisticOnly),
+        etag: null,
         byteSize: nextByteSize,
         savedAt: nowIso
       });

@@ -28,7 +28,7 @@ function formatMonthRange(monthOffset = 0) {
   };
 }
 
-function requestApiPath(apiBaseUrl, relativePath, token) {
+function requestApiPath(apiBaseUrl, relativePath, token, etag = null) {
   return new Promise((resolve, reject) => {
     let requestUrl;
     try {
@@ -49,7 +49,8 @@ function requestApiPath(apiBaseUrl, relativePath, token) {
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: 'application/json',
-        'X-Elvador-Desktop': 'true'
+        'X-Elvador-Desktop': 'true',
+        ...(etag ? { 'If-None-Match': etag } : {})
       }
     }, (response) => {
       const statusCode = Number(response.statusCode || 0);
@@ -81,6 +82,7 @@ function requestApiPath(apiBaseUrl, relativePath, token) {
           ok: true,
           statusCode,
           contentType: String(response.headers['content-type'] || 'application/json'),
+          etag: response.headers.etag || null,
           body: Buffer.concat(chunks).toString('utf8')
         });
       });
@@ -170,8 +172,26 @@ function createOfflinePrefetcher({
     emitState();
   }
 
-  async function fetchAndStore(relativePath, activeBrand, activeToken) {
-    const res = await requestApiPath(apiBaseUrl, relativePath, activeToken);
+  async function fetchAndStore(relativePath, activeBrand, activeToken, revalidate = false) {
+    const request = async (etag) => {
+      const response = await requestApiPath(apiBaseUrl, relativePath, activeToken, etag);
+      if (stopped || activeToken !== authToken || activeBrand !== brand) {
+        throw Object.assign(new Error('prefetch_session_changed'), { code: 'prefetch_session_changed' });
+      }
+      return response;
+    };
+    const etag = revalidate ? cache.get(relativePath).etag : null;
+    let res = await request(etag);
+    if (res.statusCode === 304 && etag) {
+      if (cache.get(relativePath).etag === etag) {
+        return { stored: false, unchanged: true, statusCode: 304, parsed: null };
+      }
+      // The exact offline body may have been evicted or overwritten during the request.
+      res = await request();
+    }
+    if (res.statusCode === 304) {
+      throw Object.assign(new Error('prefetch_unexpected_not_modified'), { code: 'prefetch_unexpected_not_modified' });
+    }
     if (res.statusCode === 401) {
       const err = new Error('auth_401');
       err.code = 'auth_401';
@@ -198,13 +218,14 @@ function createOfflinePrefetcher({
       bodyToStore = JSON.stringify(safeAuthPayload);
     }
 
-    cache.set(relativePath, {
+    const saved = cache.set(relativePath, {
       status: res.statusCode,
       contentType: res.contentType,
       body: bodyToStore,
-      brand: activeBrand
+      brand: activeBrand,
+      etag: revalidate ? res.etag : null
     });
-    return { stored: true, statusCode: res.statusCode, parsed };
+    return { stored: saved.ok, statusCode: res.statusCode, parsed };
   }
 
   async function syncNow({ manual = false } = {}) {
@@ -220,6 +241,7 @@ function createOfflinePrefetcher({
     const encodedBrand = encodeURIComponent(activeBrand);
     let storedCount = 0;
     let skippedCount = 0;
+    let unchangedListCount = 0;
 
     try {
       cache.setBrand(activeBrand);
@@ -253,21 +275,23 @@ function createOfflinePrefetcher({
           : urlPath
       );
 
+      // The independent Desktop prefetch used to transfer these large bodies every cycle.
       const restaurantPaths = [
-        withHotelQuery(`/api/admin/orders/${encodedBrand}/config`),
-        `/api/admin/orders/${encodedBrand}/outlets`,
-        withHotelQuery(`/api/admin/orders/${encodedBrand}/locations`),
-        withHotelQuery(`/api/admin/orders/${encodedBrand}/requests?scope=requests`),
-        withHotelQuery(`/api/admin/orders/${encodedBrand}/requests?scope=restaurant_reservations`),
-        withHotelQuery(`/api/admin/orders/${encodedBrand}/history`),
+        [withHotelQuery(`/api/admin/orders/${encodedBrand}/config`)],
+        [`/api/admin/orders/${encodedBrand}/outlets`],
+        [withHotelQuery(`/api/admin/orders/${encodedBrand}/locations`)],
+        [withHotelQuery(`/api/admin/orders/${encodedBrand}/requests?scope=requests`), true],
+        [withHotelQuery(`/api/admin/orders/${encodedBrand}/requests?scope=restaurant_reservations`), true],
+        [withHotelQuery(`/api/admin/orders/${encodedBrand}/history`)],
         // Keep inventory cached even though Menu editor stays hidden offline: Salonlar uses it when creating new manual orders.
-        withHotelQuery(`/api/admin/orders/${encodedBrand}/inventory`)
+        [withHotelQuery(`/api/admin/orders/${encodedBrand}/inventory`), true]
       ];
 
-      for (const pathItem of restaurantPaths) {
+      for (const [pathItem, revalidate] of restaurantPaths) {
         if (stopped) return { ok: false, reason: 'stopped' };
-        const result = await fetchAndStore(pathItem, activeBrand, activeToken);
+        const result = await fetchAndStore(pathItem, activeBrand, activeToken, revalidate);
         if (result.stored) storedCount += 1;
+        else if (result.unchanged) unchangedListCount += 1;
         else skippedCount += 1;
       }
 
@@ -406,6 +430,7 @@ function createOfflinePrefetcher({
         hotels: hotelCodes.length,
         storedCount,
         skippedCount,
+        unchangedListCount,
         totalEntries: cache.getMeta()?.entryCount || 0,
         sizeBytes: flushResult?.meta?.sizeBytes || cache.getMeta()?.sizeBytes || 0,
         durationMs: Date.now() - startedAt
@@ -413,6 +438,7 @@ function createOfflinePrefetcher({
       return { ok: true, storedCount, meta: cache.getMeta() };
     } catch (error) {
       const errorCode = error?.code || error?.message || 'prefetch_failed';
+      if (errorCode === 'prefetch_session_changed') return { ok: false, reason: errorCode };
       lastError = errorCode;
 
       if (errorCode === 'auth_401') {
