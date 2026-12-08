@@ -189,6 +189,12 @@ if (isStoreUpdaterSmokeTest) {
 }
 
 const config = getDesktopConfig();
+// 2026-12-08: Admin access starts on chat.elvador.com and redirects to
+// panel.elvador.com; keep both trusted so the offline bridge can recover.
+const trustedAdminOrigins = new Set([
+  new URL(config.adminUrl).origin,
+  ...(Array.isArray(config.trustedAdminOrigins) ? config.trustedAdminOrigins : [])
+]);
 const gotSingleInstanceLock = isStoreUpdaterSmokeTest || app.requestSingleInstanceLock();
 const logDirectory = earlyLogDirectory;
 const logFilePath = earlyLogFilePath;
@@ -247,6 +253,12 @@ function writeDesktopLog(message, details = null) {
         heartbeatKey = message;
         heartbeatValue = String(details);
       }
+    } else if (message === 'offline reachability check') {
+      heartbeatKey = message;
+      heartbeatValue = JSON.stringify({
+        online: Boolean(details?.online),
+        targetOrigin: details?.targetOrigin || ''
+      });
     }
     if (heartbeatKey) {
       const previous = desktopLogHeartbeats.get(heartbeatKey);
@@ -378,7 +390,7 @@ function emitWebDeployBrowserLog(event, details = {}) {
 }
 
 async function reloadPanelForWebDeploy({ previousBuildId, buildId, generatedAt, endpointUrl }) {
-  if (!mainWindow || mainWindow.isDestroyed() || !isWindowOnSameOrigin()) {
+  if (!mainWindow || mainWindow.isDestroyed() || !isWindowOnTrustedAdminOrigin()) {
     const result = {
       reloaded: true,
       skipped: true,
@@ -1036,6 +1048,18 @@ function registerDeveloperShortcuts() {
   });
 }
 
+function getTrustedAdminUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return trustedAdminOrigins.has(parsed.origin) ? parsed : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 function resolveAppUrl(rawUrl) {
   if (!rawUrl) {
     return config.adminUrl;
@@ -1044,7 +1068,7 @@ function resolveAppUrl(rawUrl) {
   try {
     const baseUrl = new URL(config.adminUrl);
     const nextUrl = new URL(rawUrl, baseUrl);
-    if (nextUrl.origin !== baseUrl.origin) {
+    if (!getTrustedAdminUrl(nextUrl)) {
       return config.adminUrl;
     }
     return nextUrl.toString();
@@ -1053,7 +1077,7 @@ function resolveAppUrl(rawUrl) {
   }
 }
 
-function isWindowOnSameOrigin() {
+function isWindowOnTrustedAdminOrigin() {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return false;
   }
@@ -1064,9 +1088,7 @@ function isWindowOnSameOrigin() {
       return false;
     }
 
-    const baseUrl = new URL(config.adminUrl);
-    const loadedUrl = new URL(currentUrl);
-    return loadedUrl.origin === baseUrl.origin;
+    return Boolean(getTrustedAdminUrl(currentUrl));
   } catch (_) {
     return false;
   }
@@ -1116,7 +1138,7 @@ function openInApp(rawUrl) {
     return;
   }
 
-  if (isWindowOnSameOrigin()) {
+  if (isWindowOnTrustedAdminOrigin()) {
     navigateInPage(targetUrl);
     return;
   }
@@ -1160,13 +1182,7 @@ function isAdminPanelSender(event) {
     return false;
   }
   const senderUrl = event.senderFrame?.url || event.sender?.getURL?.() || '';
-  try {
-    const parsed = new URL(senderUrl);
-    const adminOrigin = new URL(config.adminUrl).origin;
-    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.origin === adminOrigin;
-  } catch (_) {
-    return false;
-  }
+  return Boolean(getTrustedAdminUrl(senderUrl));
 }
 
 function getOfflineStateSnapshot() {
@@ -1205,7 +1221,7 @@ function setManualOfflineMode(enabled, reason = 'manual') {
     }
     const finishLiveReload = () => {
       if (!mainWindow || mainWindow.isDestroyed() || manualOfflineSimulation) return;
-      if (isWindowOnSameOrigin()) {
+      if (isWindowOnTrustedAdminOrigin()) {
         mainWindow.webContents.reload();
       } else {
         openInApp(getStartupUrl());
@@ -1220,7 +1236,7 @@ function setManualOfflineMode(enabled, reason = 'manual') {
   return true;
 }
 
-function shouldBlockRequestInManualOffline(rawUrl, adminOrigin) {
+function shouldBlockRequestInManualOffline(rawUrl) {
   if (!rawUrl) {
     return false;
   }
@@ -1240,7 +1256,7 @@ function shouldBlockRequestInManualOffline(rawUrl, adminOrigin) {
     return false;
   }
 
-  if (parsed.origin !== adminOrigin) {
+  if (!getTrustedAdminUrl(parsed)) {
     return true;
   }
 
@@ -1304,10 +1320,14 @@ function shouldOpenInsideApp(url) {
 
   try {
     const baseUrl = new URL(config.adminUrl);
-    const nextUrl = new URL(url);
+    const nextUrl = getTrustedAdminUrl(url);
+    if (!nextUrl) {
+      return false;
+    }
     const isPanelPath = nextUrl.pathname === baseUrl.pathname
+      || (nextUrl.origin === config.panelOrigin && nextUrl.pathname === '/')
       || /^\/(?:admin(?:\/|$)|[^/]+\/admin(?:\/|$)|admin-access\/[^/]+\/?$)/.test(nextUrl.pathname);
-    return nextUrl.origin === baseUrl.origin && isPanelPath;
+    return isPanelPath;
   } catch (_) {
     return false;
   }
@@ -1600,13 +1620,12 @@ function createMainWindow(initialUrl = getStartupUrl()) {
     shell.openExternal(url);
   });
 
-  const adminOrigin = new URL(config.adminUrl).origin;
   mainWindow.webContents.session.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] }, (details, callback) => {
     if (!manualOfflineSimulation) {
       callback({ cancel: false });
       return;
     }
-    callback({ cancel: shouldBlockRequestInManualOffline(details.url, adminOrigin) });
+    callback({ cancel: shouldBlockRequestInManualOffline(details.url) });
   });
 
   mainWindow.webContents.session.webRequest.onHeadersReceived((details, callback) => {
@@ -1615,9 +1634,10 @@ function createMainWindow(initialUrl = getStartupUrl()) {
     const isPanelRequest = mainWindow && !mainWindow.isDestroyed()
       && (details.webContentsId ?? details.webContents?.id) === mainWindow.webContents.id;
     const isMainFrame = isPanelRequest && details.resourceType === 'mainFrame';
+    const panelAssetUrl = getTrustedAdminUrl(details.url);
     const isPanelAsset = isPanelRequest && panelNavigationInProgress
       && (details.resourceType === 'script' || details.resourceType === 'stylesheet')
-      && details.url.startsWith(`${new URL(config.adminUrl).origin}/assets/`);
+      && Boolean(panelAssetUrl?.pathname.startsWith('/assets/'));
     // 2026-09-30: Cloud Run returned 429 for /admin and its assets; did-finish-load incorrectly marked the black error document as a working panel.
     if (statusCode >= 400 && (isMainFrame || isPanelAsset) && !panelLoadHttpError) {
       const retryAfterValue = headers['retry-after']?.[0] || headers['Retry-After']?.[0];
@@ -2103,7 +2123,13 @@ function registerIpcHandlers() {
     if (manualOfflineSimulation) {
       return { online: false, simulatedOffline: true };
     }
-    return checkOnlineReachability(config.adminUrl, 4000);
+    const result = await checkOnlineReachability(config.adminUrl, 4000);
+    writeDesktopLog('offline reachability check', {
+      online: result.online,
+      targetOrigin: new URL(config.adminUrl).origin,
+      senderOrigin: getTrustedAdminUrl(event.senderFrame?.url || event.sender?.getURL?.() || '')?.origin || null
+    });
+    return result;
   });
 
   ipcMain.handle('elvador:offline:exit-manual', (event) => {
