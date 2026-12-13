@@ -2005,6 +2005,30 @@ async function loadCustomizationModule() {
   }
 }
 
+function readJwtPayload(token) {
+  try {
+    const encodedPayload = String(token || '').split('.')[1];
+    if (!encodedPayload) return null;
+    const normalized = encodedPayload.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
+    return JSON.parse(Buffer.from(padded, 'base64').toString('utf8'));
+  } catch (_) {
+    return null;
+  }
+}
+
+function getDesktopSessionOwner(session = {}) {
+  const tokenPayload = readJwtPayload(session.token);
+  const accountId = session.adminUserId
+    || session.user?.adminUserId
+    || tokenPayload?.adminUserId
+    || session.username
+    || session.user?.username
+    || '';
+  const brand = session.brand || session.user?.brand || tokenPayload?.brand || '';
+  return `${brand}:${accountId}`;
+}
+
 function registerIpcHandlers() {
   let customizationOwner = '';
   let previewGeneration = 0;
@@ -2025,6 +2049,24 @@ function registerIpcHandlers() {
   ipcMain.handle('elvador:set-ui-customization', async (event, preferences) => {
     if (event.sender !== mainWindow?.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) return { ok: false };
     if (JSON.stringify(preferences || {}).length > 12000) return { ok: false };
+    const deliveryOwner = String(preferences?.desktopNotificationPreferencesOwner || '');
+    if (deliveryOwner && deliveryOwner !== customizationOwner) {
+      writeDesktopLog('notification delivery preferences rejected', {
+        reason: 'owner_changed'
+      });
+      return { ok: false, reason: 'owner_changed' };
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(
+        preferences || {},
+        'desktopNotificationPreferencesLoaded'
+      )
+    ) {
+      pendingPoller?.setNotificationPreferences(
+        preferences.desktopNotificationPreferences,
+        preferences.desktopNotificationPreferencesLoaded === true
+      );
+    }
     const owner = customizationOwner;
     const { desktopNotificationPresentation, CUSTOMIZATION_VERSION } = await loadCustomizationModule();
     if (owner !== customizationOwner) return { ok: false };
@@ -2054,7 +2096,7 @@ function registerIpcHandlers() {
   }));
 
   ipcMain.handle('elvador:sync-admin-session', (_event, session = {}) => {
-    const owner = `${session.brand || ''}:${session.adminUserId || session.user?.adminUserId || session.username || ''}`;
+    const owner = getDesktopSessionOwner(session);
     if (owner !== customizationOwner) { notificationService?.setCustomization(null); customizationOwner = owner; }
     activeSessionBrand = String(session.brand || session.user?.brand || activeSessionBrand || '').trim().toLowerCase();
     lastAdminSession = session && session.token ? { ...session } : null;
