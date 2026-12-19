@@ -170,6 +170,7 @@ const autoUpdater = IS_MICROSOFT_STORE_BUILD
 const { getDesktopConfig } = require('./config');
 const { createNativeNotificationService } = require('./nativeNotifications');
 const { createNativeNotificationSoundService } = require('./nativeNotificationSound');
+const { getRecordingHeadphones } = require('./windowsRecordingHeadphones');
 const { createDesktopPendingPoller } = require('./desktopPendingPoller');
 const { createOfflineApiCache } = require('./offlineApiCache');
 const { createOfflineOutboxStore } = require('./offlineOutboxStore');
@@ -2032,6 +2033,17 @@ function getDesktopSessionOwner(session = {}) {
 function registerIpcHandlers() {
   let customizationOwner = '';
   let previewGeneration = 0;
+  ipcMain.handle('elvador:recordings:get-headphones', async event => {
+    if (process.platform !== 'win32' || !isAdminPanelSender(event)) {
+      throw new Error('Recording output unavailable in this window');
+    }
+    try {
+      return await getRecordingHeadphones();
+    } catch (error) {
+      writeDesktopLog('recording_headphones_probe_failed', { code: error.cause?.code, killed: error.cause?.killed });
+      throw error;
+    }
+  });
   ipcMain.handle('elvador:preview-ui-customization', async (event, payload = {}) => {
     if (event.sender !== mainWindow?.webContents || event.senderFrame !== mainWindow.webContents.mainFrame || JSON.stringify(payload).length > 12000) return { shown: false };
     const owner = customizationOwner;

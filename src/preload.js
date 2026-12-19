@@ -702,6 +702,7 @@ contextBridge.exposeInMainWorld('elvadorDesktop', {
   closeUiCustomizationPreview: () => ipcRenderer.invoke('elvador:close-ui-customization-preview'),
   setUiCustomization: (preferences) => ipcRenderer.invoke('elvador:set-ui-customization', preferences),
   platform: process.platform,
+  getRecordingHeadphones: () => ipcRenderer.invoke('elvador:recordings:get-headphones'),
   getInfo: () => ipcRenderer.invoke('elvador:get-desktop-info'),
   syncAdminSession: (session) => ipcRenderer.invoke('elvador:sync-admin-session', session),
   clearAdminSession: () => ipcRenderer.invoke('elvador:clear-admin-session'),
