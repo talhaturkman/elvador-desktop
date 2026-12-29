@@ -2155,11 +2155,21 @@ function registerIpcHandlers() {
     if (!payload || typeof payload.url !== 'string' || typeof payload.body !== 'string') {
       return { ok: false, reason: 'invalid_payload' };
     }
+    // 2026-12-29: Preserve ETag from live panel responses; if the header was unavailable
+    // (e.g. older backend/CORS), retain the stored ETag only when the cached body is identical.
+    let etag = typeof payload.etag === 'string' && payload.etag.trim() ? payload.etag.trim() : null;
+    if (!etag) {
+      const existing = offlineApiCache.get(payload.url);
+      if (existing?.hit && existing.etag && existing.body === payload.body) {
+        etag = existing.etag;
+      }
+    }
     return offlineApiCache.set(payload.url, {
       status: payload.status,
       contentType: payload.contentType,
       body: payload.body,
-      brand: activeSessionBrand || undefined
+      brand: activeSessionBrand || undefined,
+      etag
     });
   });
 

@@ -698,7 +698,8 @@ function getOfflinePageBridgeScript() {
     });
   }
 
-  function cacheResponsePayload(urlStr, status, contentType, bodyText) {
+  // 2026-12-29: Forward response ETag so live panel cache writes do not wipe prefetch validators.
+  function cacheResponsePayload(urlStr, status, contentType, bodyText, etag) {
     if (!bodyText || typeof desktop.cacheApiResponse !== 'function') return;
     var ct = String(contentType || '').toLowerCase();
     if (ct.indexOf('application/json') === -1) return;
@@ -706,7 +707,8 @@ function getOfflinePageBridgeScript() {
       url: urlStr,
       status: status,
       contentType: contentType,
-      body: bodyText
+      body: bodyText,
+      etag: etag || null
     });
   }
 
@@ -771,9 +773,10 @@ function getOfflinePageBridgeScript() {
         if (method === 'GET' && response && response.ok) {
           clearAutoOffline();
           var contentType = response.headers ? response.headers.get('content-type') : '';
+          var responseEtag = response.headers ? (response.headers.get('etag') || null) : null;
           if (String(contentType || '').toLowerCase().indexOf('application/json') !== -1) {
             response.clone().text().then(function (text) {
-              cacheResponsePayload(fullUrl, response.status, contentType, text);
+              cacheResponsePayload(fullUrl, response.status, contentType, text, responseEtag);
             }).catch(function () {});
           }
         }
@@ -900,7 +903,11 @@ function getOfflinePageBridgeScript() {
                   bodyStr = real.responseText;
                 }
                 if (bodyStr) {
-                  cacheResponsePayload(fullUrl, real.status, ct, bodyStr);
+                  var xhrEtag = null;
+                  try {
+                    xhrEtag = real.getResponseHeader('etag') || null;
+                  } catch (_) {}
+                  cacheResponsePayload(fullUrl, real.status, ct, bodyStr, xhrEtag);
                 }
               } catch (_) {}
             }

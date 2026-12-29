@@ -2,9 +2,105 @@ const http = require('http');
 const https = require('https');
 
 const DEFAULT_PREFETCH_INTERVAL_MS = 300000;
+const DEFAULT_PREFETCH_JITTER_MS = 30000;
+const DEFAULT_STATIC_CATALOG_INTERVAL_MS = 30 * 60 * 1000;
+const MIN_PREFETCH_INTERVAL_MS = 60000;
 const INITIAL_PREFETCH_DELAY_MS = 5000;
 const REQUEST_TIMEOUT_MS = 20000;
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+
+function computeNextIntervalMs(baseMs, jitterMs = DEFAULT_PREFETCH_JITTER_MS) {
+  const safeBase = Math.max(MIN_PREFETCH_INTERVAL_MS, Number(baseMs) || DEFAULT_PREFETCH_INTERVAL_MS);
+  const safeJitter = Math.max(0, Number(jitterMs) || 0);
+  if (safeJitter === 0) {
+    return safeBase;
+  }
+  const offset = ((Math.random() * 2) - 1) * safeJitter;
+  return Math.max(MIN_PREFETCH_INTERVAL_MS, Math.round(safeBase + offset));
+}
+
+function hasUserModuleAccess(sessionUser, allowedRoles, permissionKeys) {
+  const role = String(sessionUser?.role || '').trim().toLowerCase();
+  if (!role) {
+    return true;
+  }
+  if (role === 'superadmin' || allowedRoles.includes(role)) {
+    return true;
+  }
+  const permissions = sessionUser?.permissions;
+  if (!permissions || typeof permissions !== 'object') {
+    return true;
+  }
+  return permissionKeys.some((key) => permissions[key] === true);
+}
+
+// 2026-12-29: Gate prefetch groups by brand configuration and user permissions so disabled
+// modules (e.g. PMS on restaurant tenants) stop generating guaranteed 403/unneeded traffic.
+// Unknown or missing config fields intentionally fail open to preserve legacy behavior.
+function resolvePrefetchCapabilities(configJson, sessionUser) {
+  const data = configJson?.data && typeof configJson.data === 'object'
+    ? configJson.data
+    : (configJson && typeof configJson === 'object' ? configJson : null);
+  const tabs = data?.brandEnabledTabs && typeof data.brandEnabledTabs === 'object'
+    ? data.brandEnabledTabs
+    : null;
+  const permissionIds = Array.isArray(data?.accountPermissionIds)
+    ? data.accountPermissionIds
+    : null;
+
+  const pmsEnabled = typeof data?.pmsEnabled === 'boolean'
+    ? data.pmsEnabled
+    : (permissionIds ? permissionIds.includes('pmsFrontOffice') : true);
+
+  const ordersTabKeys = ['ordersRequests', 'ordersInventory', 'ordersOutlets', 'ordersLocations'];
+  const hasExplicitOrdersTab = Boolean(tabs && ordersTabKeys.some((key) => typeof tabs[key] === 'boolean'));
+  const ordersBrandEnabled = hasExplicitOrdersTab
+    ? ordersTabKeys.some((key) => tabs[key] === true)
+    : true;
+  const ordersEnabled = ordersBrandEnabled && hasUserModuleAccess(
+    sessionUser,
+    ['admin', 'superadmin', 'restaurant'],
+    [
+      'ordersRequests',
+      'ordersInventory',
+      'ordersOutlets',
+      'ordersLocations',
+      'ordersKitchen',
+      'ordersReservations',
+      'roomServiceRequests',
+      'roomServiceInventory',
+      'roomServiceOutlets',
+      'roomServiceLocations',
+      'restaurant',
+      'alacarte'
+    ]
+  );
+
+  const reservationBrandEnabled = tabs && typeof tabs.reservation === 'boolean'
+    ? tabs.reservation
+    : true;
+  const reservationEnabled = reservationBrandEnabled && hasUserModuleAccess(
+    sessionUser,
+    ['admin', 'superadmin', 'reservation'],
+    ['reservation', 'pmsFrontOffice']
+  );
+
+  const pricingBrandEnabled = tabs && typeof tabs.pricing === 'boolean'
+    ? tabs.pricing
+    : true;
+  const pricingEnabled = pricingBrandEnabled && hasUserModuleAccess(
+    sessionUser,
+    ['admin', 'superadmin', 'reservation'],
+    ['pricing']
+  );
+
+  return {
+    pmsEnabled,
+    ordersEnabled,
+    reservationEnabled,
+    pricingEnabled
+  };
+}
 
 function formatLocalIsoDate(offsetDays = 0) {
   const dt = new Date();
@@ -126,7 +222,9 @@ function createOfflinePrefetcher({
   cache,
   writeLog = () => {},
   onStateChange = () => {},
-  intervalMs = DEFAULT_PREFETCH_INTERVAL_MS
+  intervalMs = DEFAULT_PREFETCH_INTERVAL_MS,
+  jitterMs = DEFAULT_PREFETCH_JITTER_MS,
+  staticCatalogIntervalMs = DEFAULT_STATIC_CATALOG_INTERVAL_MS
 }) {
   let authToken = null;
   let brand = null;
@@ -136,6 +234,7 @@ function createOfflinePrefetcher({
   let stopped = true;
   let lastSyncAt = null;
   let lastError = null;
+  const lastStaticCatalogSyncByHotel = new Map();
 
   function clearTimer() {
     if (timerId) {
@@ -159,17 +258,30 @@ function createOfflinePrefetcher({
     onStateChange(getState());
   }
 
-  function scheduleNext(delayMs = intervalMs) {
+  function scheduleNext(delayMs = intervalMs, { applyJitter = false } = {}) {
     clearTimer();
     if (stopped || !authToken || !brand) {
       emitState();
       return;
     }
 
+    const nextDelayMs = applyJitter ? computeNextIntervalMs(delayMs, jitterMs) : delayMs;
     timerId = setTimeout(() => {
       void syncNow();
-    }, delayMs);
+    }, nextDelayMs);
     emitState();
+  }
+
+  function readCachedParsed(relativePath) {
+    const cached = cache?.get(relativePath);
+    if (!cached?.hit || typeof cached.body !== 'string') {
+      return null;
+    }
+    try {
+      return JSON.parse(cached.body);
+    } catch (_) {
+      return null;
+    }
   }
 
   async function fetchAndStore(relativePath, activeBrand, activeToken, revalidate = false) {
@@ -180,10 +292,10 @@ function createOfflinePrefetcher({
       }
       return response;
     };
-    const etag = revalidate ? cache.get(relativePath).etag : null;
+    const etag = revalidate ? (cache.get(relativePath)?.etag || null) : null;
     let res = await request(etag);
     if (res.statusCode === 304 && etag) {
-      if (cache.get(relativePath).etag === etag) {
+      if (cache.get(relativePath)?.etag === etag) {
         return { stored: false, unchanged: true, statusCode: 304, parsed: null };
       }
       // The exact offline body may have been evicted or overwritten during the request.
@@ -250,8 +362,7 @@ function createOfflinePrefetcher({
         '/api/admin/check-auth',
         '/api/admin/configuration',
         `/api/admin/configuration?brand=${encodedBrand}`,
-        '/api/admin/intent-tab-status',
-        '/api/admin/reservation-requests'
+        '/api/admin/intent-tab-status'
       ];
 
       let configJson = null;
@@ -268,6 +379,16 @@ function createOfflinePrefetcher({
         }
       }
 
+      const capabilities = resolvePrefetchCapabilities(configJson, sessionUser);
+
+      if (capabilities.reservationEnabled) {
+        if (stopped) return { ok: false, reason: 'stopped' };
+        const reservationRes = await fetchAndStore('/api/admin/reservation-requests', activeBrand, activeToken, true);
+        if (reservationRes.stored) storedCount += 1;
+        else if (reservationRes.unchanged) unchangedListCount += 1;
+        else skippedCount += 1;
+      }
+
       const scopedHotel = String(sessionUser?.restaurantHotel || '').trim();
       const withHotelQuery = (urlPath) => (
         scopedHotel
@@ -276,16 +397,18 @@ function createOfflinePrefetcher({
       );
 
       // The independent Desktop prefetch used to transfer these large bodies every cycle.
-      const restaurantPaths = [
-        [withHotelQuery(`/api/admin/orders/${encodedBrand}/config`)],
-        [`/api/admin/orders/${encodedBrand}/outlets`],
-        [withHotelQuery(`/api/admin/orders/${encodedBrand}/locations`)],
-        [withHotelQuery(`/api/admin/orders/${encodedBrand}/requests?scope=requests`), true],
-        [withHotelQuery(`/api/admin/orders/${encodedBrand}/requests?scope=restaurant_reservations`), true],
-        [withHotelQuery(`/api/admin/orders/${encodedBrand}/history`)],
-        // Keep inventory cached even though Menu editor stays hidden offline: Salonlar uses it when creating new manual orders.
-        [withHotelQuery(`/api/admin/orders/${encodedBrand}/inventory`), true]
-      ];
+      const restaurantPaths = capabilities.ordersEnabled
+        ? [
+          [withHotelQuery(`/api/admin/orders/${encodedBrand}/config`)],
+          [`/api/admin/orders/${encodedBrand}/outlets`],
+          [withHotelQuery(`/api/admin/orders/${encodedBrand}/locations`)],
+          [withHotelQuery(`/api/admin/orders/${encodedBrand}/requests?scope=requests`), true],
+          [withHotelQuery(`/api/admin/orders/${encodedBrand}/requests?scope=restaurant_reservations`), true],
+          [withHotelQuery(`/api/admin/orders/${encodedBrand}/history`), true],
+          // Keep inventory cached even though Menu editor stays hidden offline: Salonlar uses it when creating new manual orders.
+          [withHotelQuery(`/api/admin/orders/${encodedBrand}/inventory`), true]
+        ]
+        : [];
 
       for (const [pathItem, revalidate] of restaurantPaths) {
         if (stopped) return { ok: false, reason: 'stopped' };
@@ -295,29 +418,31 @@ function createOfflinePrefetcher({
         else skippedCount += 1;
       }
 
+      // 2026-12-29: Removed bare /api/pricing-admin/hotels (missing ?brand= always returned 400).
       const pricingSharedPaths = [
-        `/api/pricing-admin/hotels?brand=${encodedBrand}`,
-        '/api/pricing-admin/hotels',
-        `/api/static-config/languages?brand=${encodedBrand}`,
-        '/api/static-config/languages'
+        ...(capabilities.pricingEnabled ? [[`/api/pricing-admin/hotels?brand=${encodedBrand}`, true]] : []),
+        [`/api/static-config/languages?brand=${encodedBrand}`, false],
+        ['/api/static-config/languages', false]
       ];
 
       const hotelCodeSet = new Set(extractAuthorizedHotelCodes(configJson, sessionUser));
-      for (const pathItem of pricingSharedPaths) {
+      for (const [pathItem, revalidate] of pricingSharedPaths) {
         if (stopped) return { ok: false, reason: 'stopped' };
-        const result = await fetchAndStore(pathItem, activeBrand, activeToken);
-        if (result.stored) {
-          storedCount += 1;
-          if (pathItem.startsWith('/api/pricing-admin/hotels') && Array.isArray(result.parsed?.hotels)) {
-            for (const hotel of result.parsed.hotels) {
+        const result = await fetchAndStore(pathItem, activeBrand, activeToken, revalidate);
+        if (result.stored) storedCount += 1;
+        else if (result.unchanged) unchangedListCount += 1;
+        else skippedCount += 1;
+
+        if (pathItem.startsWith('/api/pricing-admin/hotels')) {
+          const hotelsPayload = result.parsed || (result.unchanged ? readCachedParsed(pathItem) : null);
+          if (Array.isArray(hotelsPayload?.hotels)) {
+            for (const hotel of hotelsPayload.hotels) {
               const code = String(hotel?.code || '').trim().toLowerCase();
               if (code && code !== 'hotel_code') {
                 hotelCodeSet.add(code);
               }
             }
           }
-        } else {
-          skippedCount += 1;
         }
       }
 
@@ -329,95 +454,130 @@ function createOfflinePrefetcher({
         formatLocalIsoDate(2)
       ];
 
+      const nowMs = Date.now();
       for (const hotelCode of hotelCodes) {
         const encodedHotel = encodeURIComponent(hotelCode);
-        for (const dateStr of dates) {
-          if (stopped) return { ok: false, reason: 'stopped' };
-          const rackRes = await fetchAndStore(
-            `/api/pms/${encodedBrand}/hotels/${encodedHotel}/front-office?date=${encodeURIComponent(dateStr)}`,
-            activeBrand,
-            activeToken
-          );
-          if (rackRes.stored) storedCount += 1;
-          else skippedCount += 1;
-        }
+        const lastCatalogAt = lastStaticCatalogSyncByHotel.get(hotelCode) || 0;
+        const staticCatalogDue = manual
+          || lastCatalogAt === 0
+          || (nowMs - lastCatalogAt) >= staticCatalogIntervalMs;
+        let ranStaticCatalog = false;
 
-        const pmsHotelPaths = [
-          `/api/pms/${encodedBrand}/hotels/${encodedHotel}/front-office/history`,
-          `/api/pms/${encodedBrand}/hotels/${encodedHotel}/folios`,
-          `/api/pms/${encodedBrand}/hotels/${encodedHotel}/notes`,
-          `/api/pms/${encodedBrand}/hotels/${encodedHotel}/notes?scope=general`,
-          `/api/pms/${encodedBrand}/hotels/${encodedHotel}/rooms`
-        ];
+        if (capabilities.pmsEnabled) {
+          for (const dateStr of dates) {
+            if (stopped) return { ok: false, reason: 'stopped' };
+            const rackRes = await fetchAndStore(
+              `/api/pms/${encodedBrand}/hotels/${encodedHotel}/front-office?date=${encodeURIComponent(dateStr)}`,
+              activeBrand,
+              activeToken,
+              true
+            );
+            if (rackRes.stored) storedCount += 1;
+            else if (rackRes.unchanged) unchangedListCount += 1;
+            else skippedCount += 1;
+          }
 
-        for (const pathItem of pmsHotelPaths) {
-          if (stopped) return { ok: false, reason: 'stopped' };
-          const result = await fetchAndStore(pathItem, activeBrand, activeToken);
-          if (result.stored) {
-            storedCount += 1;
-            if (pathItem.endsWith('/folios') && Array.isArray(result.parsed?.folios)) {
-              for (const folio of result.parsed.folios.slice(0, 25)) {
-                if (!folio?.reservationId || stopped) continue;
-                const detailRes = await fetchAndStore(
-                  `/api/pms/${encodedBrand}/hotels/${encodedHotel}/folios/${encodeURIComponent(folio.reservationId)}`,
-                  activeBrand,
-                  activeToken
-                );
-                if (detailRes.stored) storedCount += 1;
+          const pmsHotelPaths = [
+            `/api/pms/${encodedBrand}/hotels/${encodedHotel}/front-office/history`,
+            `/api/pms/${encodedBrand}/hotels/${encodedHotel}/folios`,
+            `/api/pms/${encodedBrand}/hotels/${encodedHotel}/notes`,
+            `/api/pms/${encodedBrand}/hotels/${encodedHotel}/notes?scope=general`,
+            `/api/pms/${encodedBrand}/hotels/${encodedHotel}/rooms`
+          ];
+
+          for (const pathItem of pmsHotelPaths) {
+            if (stopped) return { ok: false, reason: 'stopped' };
+            const result = await fetchAndStore(pathItem, activeBrand, activeToken, true);
+            if (result.stored) storedCount += 1;
+            else if (result.unchanged) unchangedListCount += 1;
+            else skippedCount += 1;
+
+            if (staticCatalogDue && pathItem.endsWith('/folios')) {
+              const foliosPayload = result.parsed || (result.unchanged ? readCachedParsed(pathItem) : null);
+              if (Array.isArray(foliosPayload?.folios)) {
+                ranStaticCatalog = true;
+                for (const folio of foliosPayload.folios.slice(0, 25)) {
+                  if (!folio?.reservationId || stopped) continue;
+                  const detailRes = await fetchAndStore(
+                    `/api/pms/${encodedBrand}/hotels/${encodedHotel}/folios/${encodeURIComponent(folio.reservationId)}`,
+                    activeBrand,
+                    activeToken,
+                    true
+                  );
+                  if (detailRes.stored) storedCount += 1;
+                  else if (detailRes.unchanged) unchangedListCount += 1;
+                  else skippedCount += 1;
+                }
               }
             }
-          } else {
-            skippedCount += 1;
           }
         }
 
-        const availabilityMonthPaths = [0, 1, 2].map((monthOffset) => {
-          const { startDate, endDate } = formatMonthRange(monthOffset);
-          return `/api/pricing-admin/room-availability/${encodedHotel}?startDate=${encodeURIComponent(startDate)}&endDate=${encodeURIComponent(endDate)}`;
-        });
+        if (capabilities.pricingEnabled) {
+          const availabilityMonthPaths = [0, 1, 2].map((monthOffset) => {
+            const { startDate, endDate } = formatMonthRange(monthOffset);
+            return `/api/pricing-admin/room-availability/${encodedHotel}?startDate=${encodeURIComponent(startDate)}&endDate=${encodeURIComponent(endDate)}`;
+          });
 
-        const pricingHotelPaths = [
-          `/api/pricing-admin/occupancy/${encodedHotel}`,
-          ...availabilityMonthPaths,
-          // Keep room-info cached even though the Rooms sub-tab stays hidden offline: PriceTablePanel reads room catalogs from it.
-          `/api/pricing-admin/room-info/${encodedHotel}?language=tr`,
-          `/api/pricing-admin/room-info/${encodedHotel}?language=en`,
-          `/api/pricing-admin/markets/${encodedHotel}`,
-          `/api/pricing-admin/price-tables/markets/${encodedHotel}`
-        ];
+          const pricingHotelPaths = [
+            `/api/pricing-admin/occupancy/${encodedHotel}`,
+            ...availabilityMonthPaths
+          ];
 
-        for (const pathItem of pricingHotelPaths) {
-          if (stopped) return { ok: false, reason: 'stopped' };
-          const result = await fetchAndStore(pathItem, activeBrand, activeToken);
-          if (result.stored) {
-            storedCount += 1;
-            const marketList = Array.isArray(result.parsed?.markets) ? result.parsed.markets.slice(0, 6) : [];
-            if (pathItem === `/api/pricing-admin/markets/${encodedHotel}`) {
-              for (const market of marketList) {
-                if (!market || stopped) continue;
-                const mRes = await fetchAndStore(
-                  `/api/pricing-admin/market/${encodedHotel}/${encodeURIComponent(market)}`,
-                  activeBrand,
-                  activeToken
-                );
-                if (mRes.stored) storedCount += 1;
-                else skippedCount += 1;
-              }
-            } else if (pathItem === `/api/pricing-admin/price-tables/markets/${encodedHotel}`) {
-              for (const market of marketList) {
-                if (!market || stopped) continue;
-                const ptRes = await fetchAndStore(
-                  `/api/pricing-admin/price-table/${encodedHotel}/${encodeURIComponent(market)}`,
-                  activeBrand,
-                  activeToken
-                );
-                if (ptRes.stored) storedCount += 1;
-                else skippedCount += 1;
+          if (staticCatalogDue) {
+            ranStaticCatalog = true;
+            pricingHotelPaths.push(
+              // Keep room-info cached even though the Rooms sub-tab stays hidden offline: PriceTablePanel reads room catalogs from it.
+              `/api/pricing-admin/room-info/${encodedHotel}?language=tr`,
+              `/api/pricing-admin/room-info/${encodedHotel}?language=en`,
+              `/api/pricing-admin/markets/${encodedHotel}`,
+              `/api/pricing-admin/price-tables/markets/${encodedHotel}`
+            );
+          }
+
+          for (const pathItem of pricingHotelPaths) {
+            if (stopped) return { ok: false, reason: 'stopped' };
+            const result = await fetchAndStore(pathItem, activeBrand, activeToken, true);
+            if (result.stored) storedCount += 1;
+            else if (result.unchanged) unchangedListCount += 1;
+            else skippedCount += 1;
+
+            if (staticCatalogDue) {
+              const listPayload = result.parsed || (result.unchanged ? readCachedParsed(pathItem) : null);
+              const marketList = Array.isArray(listPayload?.markets) ? listPayload.markets.slice(0, 6) : [];
+              if (pathItem === `/api/pricing-admin/markets/${encodedHotel}`) {
+                for (const market of marketList) {
+                  if (!market || stopped) continue;
+                  const mRes = await fetchAndStore(
+                    `/api/pricing-admin/market/${encodedHotel}/${encodeURIComponent(market)}`,
+                    activeBrand,
+                    activeToken,
+                    true
+                  );
+                  if (mRes.stored) storedCount += 1;
+                  else if (mRes.unchanged) unchangedListCount += 1;
+                  else skippedCount += 1;
+                }
+              } else if (pathItem === `/api/pricing-admin/price-tables/markets/${encodedHotel}`) {
+                for (const market of marketList) {
+                  if (!market || stopped) continue;
+                  const ptRes = await fetchAndStore(
+                    `/api/pricing-admin/price-table/${encodedHotel}/${encodeURIComponent(market)}`,
+                    activeBrand,
+                    activeToken,
+                    true
+                  );
+                  if (ptRes.stored) storedCount += 1;
+                  else if (ptRes.unchanged) unchangedListCount += 1;
+                  else skippedCount += 1;
+                }
               }
             }
-          } else {
-            skippedCount += 1;
           }
+        }
+
+        if (ranStaticCatalog) {
+          lastStaticCatalogSyncByHotel.set(hotelCode, Date.now());
         }
       }
 
@@ -463,7 +623,7 @@ function createOfflinePrefetcher({
     } finally {
       inFlight = false;
       if (!stopped && authToken && brand) {
-        scheduleNext(intervalMs);
+        scheduleNext(intervalMs, { applyJitter: true });
       } else {
         emitState();
       }
@@ -495,9 +655,10 @@ function createOfflinePrefetcher({
     stopped = false;
     if (sessionChanged) {
       lastError = null;
+      lastStaticCatalogSyncByHotel.clear();
       scheduleNext(INITIAL_PREFETCH_DELAY_MS);
     } else if (!timerId) {
-      scheduleNext(intervalMs);
+      scheduleNext(intervalMs, { applyJitter: true });
     } else {
       emitState();
     }
@@ -506,6 +667,7 @@ function createOfflinePrefetcher({
   function stop() {
     stopped = true;
     authToken = null;
+    lastStaticCatalogSyncByHotel.clear();
     clearTimer();
     emitState();
   }
